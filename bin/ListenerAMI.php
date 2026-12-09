@@ -20,6 +20,7 @@
 namespace Modules\ModuleHttpAlert\bin;
 require_once 'Globals.php';
 
+use MikoPBX\Common\Models\CallDetailRecordsTmp;
 use MikoPBX\Common\Models\Extensions;
 use MikoPBX\Core\System\Util;
 use MikoPBX\Core\Workers\WorkerBase;
@@ -65,6 +66,12 @@ class ListenerAMI extends WorkerBase
      * @var array
      */
     private array $activeChannels = [];
+
+    /**
+     * Данные для глобального события завершения звонка по linkedid.
+     * @var array
+     */
+    private array $completedCalls = [];
 
     /**
      * Handles the received signal.
@@ -119,6 +126,7 @@ class ListenerAMI extends WorkerBase
         }
 
         $this->logger->rotate();
+        $this->cleanupCompletedCalls();
         $this->lastUpdateSettings = time();
         $this->users     = [];
         $this->innerNums = [];
@@ -675,70 +683,184 @@ class ListenerAMI extends WorkerBase
     /**
      * Обработка события завершения телефонного звонка.
      *
+     * Событие hangup_update_cdr приходит по одному на каждую CDR запись звонка (linkedid),
+     * после того как звонок полностью завершен.
+     * - urlCompleteCdr отправляется по каждой записи, где участвует сотрудник.
+     * - urlCompleteCdrGlobal отправляется ровно один раз на linkedid, по последней записи,
+     *   в том числе если сотрудник в звонке не участвовал (например, клиент положил трубку в IVR).
+     *
      * @param $data
      */
     private function actionCompleteCdr($data):void
     {
-        // Это событие приходит только когда все cdr обработаны.
+        $linkedId = (string)($data['linkedid'] ?? '');
+        if ($linkedId === '') {
+            return;
+        }
+        // В событии отсутствуют пустые поля (например, recordingfile у неотвеченного вызова).
+        $data = array_merge([
+            'UNIQUEID'      => '',
+            'src_num'       => '',
+            'dst_num'       => '',
+            'start'         => '',
+            'endtime'       => '',
+            'did'           => '',
+            'disposition'   => '',
+            'GLOBAL_STATUS' => '',
+            'recordingfile' => '',
+        ], $data);
+        $data['src_num'] = (string)$data['src_num'];
+        $data['dst_num'] = (string)$data['dst_num'];
         if (isset($this->users[$data['src_num']])) {
             // Это исходящий вызов.
-            $USER_ID = $this->users[$data['src_num']];
+            $userId = $this->users[$data['src_num']];
         } elseif (isset($this->users[$data['dst_num']])) {
             // Это входящие вызов.
-            $USER_ID = $this->users[$data['dst_num']];
+            $userId = $this->users[$data['dst_num']];
         } else {
-            return;
+            // Сотрудник не участвовал (IVR, очередь, приложение).
+            $userId = '';
         }
         $uid     = $data['UNIQUEID'];
         $endTime = date(\DateTimeInterface::ATOM, strtotime($data['endtime']));
         $start   = date(\DateTimeInterface::ATOM, strtotime($data['start']));
-        $ended = false;
-        $did = '';
+        $did  = '';
         $type = '';
-        foreach ( $this->calls[$data['linkedid']]??[] as $index => $callData){
+        foreach ( $this->calls[$linkedId]??[] as $index => $callData){
             if(empty($did)){
-                $did = $callData['did'];
+                $did = $callData['did']??'';
             }
             if($callData['src'] === $data['src_num'] && $callData['dst'] === $data['dst_num']
-               && $callData['date'] === $start && $callData['end'] === $endTime){
-                $uid = $callData['uid'];
-                $ended = $callData['complite']??false;
+               && $callData['date'] === $start && ($callData['end']??'') === $endTime){
+                $uid  = $callData['uid'];
                 $type = $callData['type']??'';
-                unset($this->calls[$data['linkedid']][$index]);
-                continue;
+                unset($this->calls[$linkedId][$index]);
             }
-            $this->calls[$data['linkedid']][$index]['complite'] = true;
+        }
+        if ($did === '') {
+            $did = (string)($data['did'] ?? '');
+        }
+        if ($type === '') {
+            $type = $this->detectCallType($data['src_num'], $data['dst_num']);
         }
 
         $call = [
             'did'              => $did,
             'uid'              => $uid,
-            'id'               => $data['linkedid'],
-            'date'             => date(\DateTimeInterface::ATOM, strtotime($data['start'])),
-            'user'             => $USER_ID,
+            'id'               => $linkedId,
+            'date'             => $start,
+            'user'             => $userId,
             'src'              => $data['src_num'],
             'dst'              => $data['dst_num'],
-            'g-missed'         => $data['GLOBAL_STATUS'] !== 'ANSWERED',
+            'g-missed'         => ($data['GLOBAL_STATUS'] ?: $data['disposition']) !== 'ANSWERED',
             'missed'           => $data['disposition'] !== 'ANSWERED',
-            'filename'         => $data['recordingfile'],
+            'filename'         => (string)$data['recordingfile'],
             'action'           => 'end-call',
         ];
 
-        if( !($this->incomingOnly && $type !== 'incoming') ){
+        $allowedType = !($this->incomingOnly && $type !== 'incoming');
+        if ($allowedType && $userId !== '') {
             $this->send($this->urlCompleteCdr, $call);
-            if($ended === false){
-                $call['action'] = 'end-call-global';
-                $this->send($this->urlCompleteCdrGlobal, $call);
+        }
+
+        // Накапливаем данные для глобального события: приоритет у отвеченной записи сотрудника.
+        $prev = $this->completedCalls[$linkedId] ?? null;
+        if ($prev === null || $this->completedCallPriority($call, $allowedType) > $prev['priority']) {
+            $this->completedCalls[$linkedId] = [
+                'call'     => $call,
+                'allowed'  => $allowedType,
+                'priority' => $this->completedCallPriority($call, $allowedType),
+                'time'     => time(),
+                'sent'     => $prev['sent'] ?? false,
+            ];
+        }
+        if ($this->completedCalls[$linkedId]['sent'] === false && $this->isLastCdrOfCall($linkedId, (string)$data['UNIQUEID'])) {
+            $this->completedCalls[$linkedId]['sent'] = true;
+            $global = $this->completedCalls[$linkedId]['call'];
+            if ($this->completedCalls[$linkedId]['allowed']) {
+                $global['action'] = 'end-call-global';
+                $this->send($this->urlCompleteCdrGlobal, $global);
             }
         }
+
         // Чистим мусор.
         foreach ([$data['src_chan']??'', $data['dst_chan']??'', $data['UNIQUEID']??''] as $value){
             if(isset($this->activeChannels[$value])){
                 unset($this->activeChannels[$value]);
             }
         }
-        if(empty($this->calls[$data['linkedid']])){
-            unset($this->calls[$data['linkedid']]);
+        if(empty($this->calls[$linkedId])){
+            unset($this->calls[$linkedId]);
+        }
+    }
+
+    /**
+     * Приоритет CDR записи при выборе данных для глобального события завершения.
+     */
+    private function completedCallPriority(array $call, bool $allowed): int
+    {
+        $priority = 0;
+        if ($allowed) {
+            $priority += 4;
+        }
+        if ($call['user'] !== '') {
+            $priority += 2;
+        }
+        if ($call['missed'] === false) {
+            $priority += 1;
+        }
+        return $priority;
+    }
+
+    /**
+     * Определяет тип вызова по номерам, если звонок не отслеживался по событиям dial.
+     */
+    private function detectCallType(string $src, string $dst): string
+    {
+        $srcInner = isset($this->users[$src]) || in_array(self::getPhoneIndex($src), $this->innerNums, true);
+        if (!$srcInner && strlen($src) > $this->extensionLength) {
+            return 'incoming';
+        }
+        $dstInner = isset($this->users[$dst]) || in_array(self::getPhoneIndex($dst), $this->innerNums, true);
+        if ($srcInner && !$dstInner && strlen($dst) > $this->extensionLength) {
+            return 'outgoing';
+        }
+        return 'inner';
+    }
+
+    /**
+     * Проверяет, что по linkedid не осталось необработанных CDR записей, кроме текущей.
+     * Core помечает запись work_completed=1 перед отправкой события hangup_update_cdr,
+     * поэтому записи, по которым событие еще не отправлено, имеют work_completed<>1.
+     */
+    private function isLastCdrOfCall(string $linkedId, string $uniqueId): bool
+    {
+        try {
+            $remaining = CallDetailRecordsTmp::count([
+                'linkedid = :linkedid: AND UNIQUEID <> :uid: AND work_completed <> 1',
+                'bind' => ['linkedid' => $linkedId, 'uid' => $uniqueId],
+            ]);
+        } catch (\Throwable $e) {
+            $this->logger->writeError('CDR tmp check failed: ' . $e->getMessage());
+            return true;
+        }
+        if ($remaining > 0) {
+            $this->logger->writeInfo("WAIT: $linkedId, remaining CDR: $remaining");
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Удаляет устаревшие данные о завершенных звонках.
+     */
+    private function cleanupCompletedCalls(): void
+    {
+        $border = time() - 3600;
+        foreach ($this->completedCalls as $linkedId => $info) {
+            if ($info['time'] < $border) {
+                unset($this->completedCalls[$linkedId]);
+            }
         }
     }
 
