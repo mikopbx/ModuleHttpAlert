@@ -2,6 +2,8 @@
     "name": "mikopbx/moduletemplate",
     "description": "ModuleHttpAlert",
     "require": {
+        "php": "^7.4 || ^8.0",
+        "cesargb/php-log-rotation": "^2.5",
         "mikopbx/core": ">=2023.2.160"
     },
     "autoload": {

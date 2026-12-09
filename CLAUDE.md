@@ -9,8 +9,10 @@ ModuleHttpAlert — модуль расширения MikoPBX, отправля�
 ## Build & Dependencies
 
 ```bash
-composer install          # установка зависимостей (Guzzle, log-rotation)
+composer install          # установка зависимостей (cesargb/php-log-rotation; Guzzle берётся из vendor Core)
 ```
+
+`vendor/` в `.gitignore`: все зависимости модуля обязаны быть объявлены в `composer.json`. Сборка — GitHub Actions (`.github/workflows/build.yml` → общий `mikopbx/.github-workflows/extension-publish.yml`), который выполняет `composer install` (без `mikopbx/core`) в образе `modules-builder-php7.4` и упаковывает `vendor/` в zip. Push в `master` публикует релиз, в `develop` — только сборка.
 
 Минимальные требования: PHP 7.4.6, MikoPBX Core >= 2023.2.160. Тестов нет. Линтера нет.
 
